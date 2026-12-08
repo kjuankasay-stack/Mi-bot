@@ -13,7 +13,7 @@ const ffmpeg = require('fluent-ffmpeg');
 const { Sticker, StickerTypes } = require('wa-sticker-formatter');
 
 const execAsync = promisify(exec);
-const PHONE_NUMBER = process.env.PHONE_NUMBER || '51929792392';
+const PHONE_NUMBER = '51929792392';
 const TEMP_DIR = path.join(__dirname, 'temp');
 
 if (!fs.existsSync(TEMP_DIR)) {
@@ -55,9 +55,7 @@ async function downloadWithYtDlp(queryOrUrl, mode = 'video') {
     await execAsync(cmd);
     const files = fs.readdirSync(TEMP_DIR).filter((f) => f.startsWith(id) && f.endsWith('.mp3'));
     if (!files.length) throw new Error('No se pudo generar el audio.');
-    return files[Math.floor(Math.random() * files.length)]
-      ? path.join(TEMP_DIR, files[Math.floor(Math.random() * files.length)])
-      : null;
+    return path.join(TEMP_DIR, files[Math.floor(Math.random() * files.length)]);
   } else {
     const outTemplate = path.join(TEMP_DIR, `${id}.%(ext)s`);
     const cmd = `yt-dlp -f "mp4[height<=720]/best[ext=mp4]/best" ${searchArg} -o "${outTemplate}" "${target}"`;
@@ -84,8 +82,7 @@ async function start() {
   if (!sock.authState.creds.registered) {
     setTimeout(async () => {
       try {
-        const cleanNumber = PHONE_NUMBER.replace(/\D/g, '');
-        const code = await sock.requestPairingCode(cleanNumber);
+        const code = await sock.requestPairingCode(PHONE_NUMBER);
         console.log('================================');
         console.log('TU CODIGO ES: ' + code);
         console.log('================================');
@@ -253,4 +250,3 @@ async function start() {
 }
 
 start();
-  
