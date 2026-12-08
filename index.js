@@ -6,6 +6,7 @@ const {
 } = require('@whiskeysockets/baileys');
 const express = require('express');
 const pino = require('pino');
+const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
@@ -21,13 +22,13 @@ if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true });
 }
 
-// Servidor HTTP mínimo para que Render Web Service marque el deploy como Live
 const app = express();
 const PORT = process.env.PORT || 3000;
 app.get('/', (_req, res) => res.send('Bot activo'));
 app.listen(PORT, () => console.log('Servidor HTTP en puerto ' + PORT));
 
-let pairingRequested = false;
+let pairingInterval = null;
+let isRequestingCode = false;
 
 function isUrl(str = '') {
   return /^https?:\/\//i.test(str.trim());
@@ -77,6 +78,21 @@ async function downloadWithYtDlp(queryOrUrl, mode = 'video') {
   }
 }
 
+async function askPairingCode(sock) {
+  if (isRequestingCode || sock.authState.creds.registered) return;
+  isRequestingCode = true;
+  try {
+    const code = await sock.requestPairingCode(PHONE_NUMBER);
+    console.log('====================================');
+    console.log('CODIGO DE VINCULACION: ' + code);
+    console.log('====================================');
+  } catch (e) {
+    console.log('Esperando conexion estable para codigo:', e.message);
+  } finally {
+    isRequestingCode = false;
+  }
+}
+
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState('auth');
   const sock = makeWASocket({
@@ -88,30 +104,38 @@ async function start() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  if (!sock.authState.creds.registered && !pairingRequested) {
-    pairingRequested = true;
-    setTimeout(async () => {
-      try {
-        const code = await sock.requestPairingCode(PHONE_NUMBER);
-        console.log('================================');
-        console.log('TU CODIGO ES: ' + code);
-        console.log('================================');
-      } catch (e) {
-        pairingRequested = false;
-        console.log('Error pidiendo codigo:', e.message);
+  if (!sock.authState.creds.registered && !pairingInterval) {
+    setTimeout(() => askPairingCode(sock), 4000);
+    // Reintenta cada 3 minutos (180000 ms) si aún no está registrado
+    pairingInterval = setInterval(() => {
+      if (!sock.authState.creds.registered) {
+        askPairingCode(sock);
+      } else {
+        clearInterval(pairingInterval);
+        pairingInterval = null;
       }
-    }, 5000);
+    }, 180000);
   }
 
   sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr && !sock.authState.creds.registered) {
+      qrcode.generate(qr, { small: true });
+    }
+
     if (connection === 'close') {
       const shouldReconnect =
         lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
       console.log('Conexion cerrada, reconectando:', shouldReconnect);
-      if (shouldReconnect) start();
+      if (shouldReconnect) {
+        setTimeout(() => start(), 3000);
+      }
     } else if (connection === 'open') {
-      pairingRequested = true;
+      if (pairingInterval) {
+        clearInterval(pairingInterval);
+        pairingInterval = null;
+      }
       console.log('CONECTADO');
     }
   });
