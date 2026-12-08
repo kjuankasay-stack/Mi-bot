@@ -1,5 +1,74 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  downloadMediaMessage,
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
+const fs = require('fs');
+const path = require('path');
+const { exec } = require('child_process');
+const { promisify } = require('util');
+const ffmpeg = require('fluent-ffmpeg');
+const { Sticker, StickerTypes } = require('wa-sticker-formatter');
+
+const execAsync = promisify(exec);
+const PHONE_NUMBER = process.env.PHONE_NUMBER || '51929792392';
+const TEMP_DIR = path.join(__dirname, 'temp');
+
+if (!fs.existsSync(TEMP_DIR)) {
+  fs.mkdirSync(TEMP_DIR, { recursive: true });
+}
+
+function isUrl(str = '') {
+  return /^https?:\/\//i.test(str.trim());
+}
+
+function cleanFile(filePath) {
+  if (filePath && fs.existsSync(filePath)) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch (_) {}
+  }
+}
+
+function extractAudioFromVideo(inputPath, outputAudioPath) {
+  return new Promise((resolve, reject) => {
+    ffmpeg(inputPath)
+      .noVideo()
+      .audioCodec('libopus')
+      .format('ogg')
+      .save(outputAudioPath)
+      .on('end', () => resolve(outputAudioPath))
+      .on('error', reject);
+  });
+}
+
+async function downloadWithYtDlp(queryOrUrl, mode = 'video') {
+  const id = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  const target = isUrl(queryOrUrl) ? queryOrUrl.trim() : `ytsearch5:${queryOrUrl.trim()}`;
+  const searchArg = isUrl(queryOrUrl) ? '' : '--playlist-items 1-5';
+
+  if (mode === 'audio') {
+    const outTemplate = path.join(TEMP_DIR, `${id}.%(ext)s`);
+    const cmd = `yt-dlp -x --audio-format mp3 ${searchArg} -o "${outTemplate}" "${target}"`;
+    await execAsync(cmd);
+    const files = fs.readdirSync(TEMP_DIR).filter((f) => f.startsWith(id) && f.endsWith('.mp3'));
+    if (!files.length) throw new Error('No se pudo generar el audio.');
+    return files[Math.floor(Math.random() * files.length)]
+      ? path.join(TEMP_DIR, files[Math.floor(Math.random() * files.length)])
+      : null;
+  } else {
+    const outTemplate = path.join(TEMP_DIR, `${id}.%(ext)s`);
+    const cmd = `yt-dlp -f "mp4[height<=720]/best[ext=mp4]/best" ${searchArg} -o "${outTemplate}" "${target}"`;
+    await execAsync(cmd);
+    const files = fs
+      .readdirSync(TEMP_DIR)
+      .filter((f) => f.startsWith(id) && /\.(mp4|mkv|webm)$/i.test(f));
+    if (!files.length) throw new Error('No se pudo descargar el video.');
+    return path.join(TEMP_DIR, files[Math.floor(Math.random() * files.length)]);
+  }
+}
 
 async function start() {
   const { state, saveCreds } = await useMultiFileAuthState('auth');
@@ -7,20 +76,19 @@ async function start() {
     logger: pino({ level: 'silent' }),
     auth: state,
     printQRInTerminal: false,
-    browser: ['Mi Bot', 'Chrome', '1.0'],
+    browser: ['Bot', 'Chrome', '1.0'],
   });
 
   sock.ev.on('creds.update', saveCreds);
 
-  // Si no está vinculado, pide código de emparejamiento
   if (!sock.authState.creds.registered) {
     setTimeout(async () => {
       try {
-        const code = await sock.requestPairingCode('51929792392');
+        const cleanNumber = PHONE_NUMBER.replace(/\D/g, '');
+        const code = await sock.requestPairingCode(cleanNumber);
         console.log('================================');
         console.log('TU CODIGO ES: ' + code);
         console.log('================================');
-        console.log('Ve a WhatsApp > Dispositivos vinculados > Vincular con numero de telefono y escribelo');
       } catch (e) {
         console.log('Error pidiendo codigo:', e.message);
       }
@@ -30,22 +98,159 @@ async function start() {
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect } = update;
     if (connection === 'close') {
-      const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+      const shouldReconnect =
+        lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
       console.log('Conexion cerrada, reconectando:', shouldReconnect);
       if (shouldReconnect) start();
     } else if (connection === 'open') {
-      console.log('¡CONECTADO! Ya esta vinculado');
+      console.log('CONECTADO');
     }
   });
 
   sock.ev.on('messages.upsert', async ({ messages }) => {
     const m = messages[0];
     if (!m.message || m.key.fromMe) return;
-    const text = m.message.conversation || m.message.extendedTextMessage?.text || '';
-    console.log('Mensaje:', text);
-    if (text.toLowerCase() === '!ping') {
-      await sock.sendMessage(m.key.remoteJid, { text: 'pong 🏓' });
+
+    const jid = m.key.remoteJid;
+    const text = (
+      m.message.conversation ||
+      m.message.extendedTextMessage?.text ||
+      m.message.videoMessage?.caption ||
+      m.message.imageMessage?.caption ||
+      ''
+    ).trim();
+
+    if (!text.startsWith('$')) return;
+
+    const spaceIndex = text.indexOf(' ');
+    const rawCmd = (spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex)).toLowerCase();
+    const query = spaceIndex === -1 ? '' : text.slice(spaceIndex + 1).trim();
+
+    try {
+      switch (rawCmd) {
+        case 'menu': {
+          await sock.sendMessage(jid, {
+            text: [
+              'Activado pa complacerte de muchas formas ozi ozi🗣️🔥',
+              '',
+              '*Comandos:*',
+              '• *$menu*',
+              '• *$stickerzzz* / *$szzz* (responde o envía video)',
+              '• *$ytV* <url o búsqueda>',
+              '• *$ttV* <url o búsqueda>',
+              '• *$play* <nombre de canción>',
+            ].join('\n'),
+          });
+          break;
+        }
+
+        case 'stickerzzz':
+        case 'szzz': {
+          const quoted = m.message.extendedTextMessage?.contextInfo?.quotedMessage;
+          const videoMsg = m.message.videoMessage || quoted?.videoMessage;
+
+          if (!videoMsg) {
+            await sock.sendMessage(jid, {
+              text: 'Envía o responde a un video con *$stickerzzz* o *$szzz*.',
+            });
+            break;
+          }
+
+          const videoBuffer = await downloadMediaMessage(
+            quoted ? { key: m.key, message: quoted } : m,
+            'buffer',
+            {},
+            { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+          );
+
+          const baseId = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+          const videoPath = path.join(TEMP_DIR, `${baseId}.mp4`);
+          const audioPath = path.join(TEMP_DIR, `${baseId}.ogg`);
+
+          fs.writeFileSync(videoPath, videoBuffer);
+
+          const stickerBuffer = await new Sticker(videoPath, {
+            type: StickerTypes.FULL,
+            quality: 60,
+          }).toBuffer();
+
+          await extractAudioFromVideo(videoPath, audioPath);
+
+          await sock.sendMessage(jid, { sticker: stickerBuffer });
+          await sock.sendMessage(jid, {
+            audio: fs.readFileSync(audioPath),
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: false,
+          });
+
+          cleanFile(videoPath);
+          cleanFile(audioPath);
+          break;
+        }
+
+        case 'ytv': {
+          if (!query) {
+            await sock.sendMessage(jid, { text: 'Usa *$ytV* <url o búsqueda>.' });
+            break;
+          }
+
+          const filePath = await downloadWithYtDlp(query, 'video');
+          await sock.sendMessage(jid, {
+            video: fs.readFileSync(filePath),
+            mimetype: 'video/mp4',
+          });
+
+          cleanFile(filePath);
+          break;
+        }
+
+        case 'ttv': {
+          if (!query) {
+            await sock.sendMessage(jid, { text: 'Usa *$ttV* <url o búsqueda>.' });
+            break;
+          }
+
+          const filePath = await downloadWithYtDlp(
+            isUrl(query) ? query : `tiktok ${query}`,
+            'video'
+          );
+          await sock.sendMessage(jid, {
+            video: fs.readFileSync(filePath),
+            mimetype: 'video/mp4',
+          });
+
+          cleanFile(filePath);
+          break;
+        }
+
+        case 'play': {
+          if (!query) {
+            await sock.sendMessage(jid, { text: 'Usa *$play* <nombre de canción>.' });
+            break;
+          }
+
+          const audioFilePath = await downloadWithYtDlp(query, 'audio');
+          await sock.sendMessage(jid, {
+            audio: fs.readFileSync(audioFilePath),
+            mimetype: 'audio/mpeg',
+            ptt: false,
+          });
+
+          cleanFile(audioFilePath);
+          break;
+        }
+
+        default:
+          break;
+      }
+    } catch (err) {
+      console.error('Error en comando:', rawCmd, err);
+      await sock.sendMessage(jid, {
+        text: `Error en *$${rawCmd}*: ${err.message}`,
+      });
     }
   });
 }
+
 start();
+  
