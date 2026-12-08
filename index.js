@@ -3,6 +3,8 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  Browsers,
 } = require('@whiskeysockets/baileys');
 const express = require('express');
 const pino = require('pino');
@@ -16,6 +18,7 @@ const { Sticker, StickerTypes } = require('wa-sticker-formatter');
 
 const execAsync = promisify(exec);
 const PHONE_NUMBER = '51929792392';
+const AUTH_DIR = path.join(__dirname, 'auth');
 const TEMP_DIR = path.join(__dirname, 'temp');
 
 if (!fs.existsSync(TEMP_DIR)) {
@@ -27,8 +30,8 @@ const PORT = process.env.PORT || 3000;
 app.get('/', (_req, res) => res.send('Bot activo'));
 app.listen(PORT, () => console.log('Servidor HTTP en puerto ' + PORT));
 
-let pairingInterval = null;
-let isRequestingCode = false;
+let pairingTimer = null;
+let codeAlreadyPrintedForSession = false;
 
 function isUrl(str = '') {
   return /^https?:\/\//i.test(str.trim());
@@ -38,6 +41,15 @@ function cleanFile(filePath) {
   if (filePath && fs.existsSync(filePath)) {
     try {
       fs.unlinkSync(filePath);
+    } catch (_) {}
+  }
+}
+
+function resetAuthFolder() {
+  if (fs.existsSync(AUTH_DIR)) {
+    try {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      console.log('Carpeta auth limpiada para reintentar vinculacion limpia.');
     } catch (_) {}
   }
 }
@@ -78,43 +90,47 @@ async function downloadWithYtDlp(queryOrUrl, mode = 'video') {
   }
 }
 
-async function askPairingCode(sock) {
-  if (isRequestingCode || sock.authState.creds.registered) return;
-  isRequestingCode = true;
-  try {
-    const code = await sock.requestPairingCode(PHONE_NUMBER);
-    console.log('====================================');
-    console.log('CODIGO DE VINCULACION: ' + code);
-    console.log('====================================');
-  } catch (e) {
-    console.log('Esperando conexion estable para codigo:', e.message);
-  } finally {
-    isRequestingCode = false;
-  }
-}
-
 async function start() {
+  const { version, isLatest } = await fetchLatestBaileysVersion();
+  console.log(`Usando version WhatsApp: ${version.join('.')} | Es la ultima: ${isLatest}`);
+
   const { state, saveCreds } = await useMultiFileAuthState('auth');
+  codeAlreadyPrintedForSession = false;
+
   const sock = makeWASocket({
+    version,
     logger: pino({ level: 'silent' }),
     auth: state,
     printQRInTerminal: false,
-    browser: ['Bot', 'Chrome', '1.0'],
+    browser: Browsers.ubuntu('Chrome'),
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+    keepAliveIntervalMs: 25000,
   });
 
   sock.ev.on('creds.update', saveCreds);
 
-  if (!sock.authState.creds.registered && !pairingInterval) {
-    setTimeout(() => askPairingCode(sock), 4000);
-    // Reintenta cada 3 minutos (180000 ms) si aún no está registrado
-    pairingInterval = setInterval(() => {
-      if (!sock.authState.creds.registered) {
-        askPairingCode(sock);
-      } else {
-        clearInterval(pairingInterval);
-        pairingInterval = null;
+  const scheduleCodeRequest = () => {
+    if (sock.authState.creds.registered || codeAlreadyPrintedForSession) return;
+    if (pairingTimer) clearTimeout(pairingTimer);
+
+    pairingTimer = setTimeout(async () => {
+      if (sock.authState.creds.registered || codeAlreadyPrintedForSession) return;
+      try {
+        const code = await sock.requestPairingCode(PHONE_NUMBER);
+        codeAlreadyPrintedForSession = true;
+        console.log('====================================');
+        console.log('CODIGO DE VINCULACION: ' + code);
+        console.log('INGRESALO EN WHATSAPP AHORA');
+        console.log('====================================');
+      } catch (e) {
+        console.log('Error pidiendo codigo:', e.message);
       }
-    }, 180000);
+    }, 3500);
+  };
+
+  if (!sock.authState.creds.registered) {
+    scheduleCodeRequest();
   }
 
   sock.ev.on('connection.update', (update) => {
@@ -125,18 +141,30 @@ async function start() {
     }
 
     if (connection === 'close') {
-      const shouldReconnect =
-        lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-      console.log('Conexion cerrada, reconectando:', shouldReconnect);
-      if (shouldReconnect) {
-        setTimeout(() => start(), 3000);
+      if (pairingTimer) {
+        clearTimeout(pairingTimer);
+        pairingTimer = null;
+      }
+
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const loggedOut = statusCode === DisconnectReason.loggedOut;
+      console.log('Conexion cerrada. Codigo:', statusCode, '| Cerrada sesion:', loggedOut);
+
+      // Si no estaba vinculado y se cerró con error de sesión/conflicto, limpia auth para no arrastrar datos rotos
+      if (!sock.authState.creds.registered && !loggedOut) {
+        resetAuthFolder();
+      }
+
+      if (!loggedOut) {
+        // Espera un poco más antes de reconectar para no pisar el código ni saturar reconexiones
+        setTimeout(() => start(), 8000);
       }
     } else if (connection === 'open') {
-      if (pairingInterval) {
-        clearInterval(pairingInterval);
-        pairingInterval = null;
+      if (pairingTimer) {
+        clearTimeout(pairingTimer);
+        pairingTimer = null;
       }
-      console.log('CONECTADO');
+      console.log('CONECTADO A WHATSAPP');
     }
   });
 
