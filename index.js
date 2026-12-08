@@ -4,6 +4,7 @@ const {
   DisconnectReason,
   downloadMediaMessage,
 } = require('@whiskeysockets/baileys');
+const express = require('express');
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
@@ -19,6 +20,14 @@ const TEMP_DIR = path.join(__dirname, 'temp');
 if (!fs.existsSync(TEMP_DIR)) {
   fs.mkdirSync(TEMP_DIR, { recursive: true });
 }
+
+// Servidor HTTP mínimo para que Render Web Service marque el deploy como Live
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.get('/', (_req, res) => res.send('Bot activo'));
+app.listen(PORT, () => console.log('Servidor HTTP en puerto ' + PORT));
+
+let pairingRequested = false;
 
 function isUrl(str = '') {
   return /^https?:\/\//i.test(str.trim());
@@ -79,7 +88,8 @@ async function start() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  if (!sock.authState.creds.registered) {
+  if (!sock.authState.creds.registered && !pairingRequested) {
+    pairingRequested = true;
     setTimeout(async () => {
       try {
         const code = await sock.requestPairingCode(PHONE_NUMBER);
@@ -87,9 +97,10 @@ async function start() {
         console.log('TU CODIGO ES: ' + code);
         console.log('================================');
       } catch (e) {
+        pairingRequested = false;
         console.log('Error pidiendo codigo:', e.message);
       }
-    }, 3000);
+    }, 5000);
   }
 
   sock.ev.on('connection.update', (update) => {
@@ -100,6 +111,7 @@ async function start() {
       console.log('Conexion cerrada, reconectando:', shouldReconnect);
       if (shouldReconnect) start();
     } else if (connection === 'open') {
+      pairingRequested = true;
       console.log('CONECTADO');
     }
   });
